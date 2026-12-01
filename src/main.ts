@@ -320,6 +320,7 @@ async function main(): Promise<void> {
   void getCurrentWebview().onDragDropEvent((ev) => {
     if (ev.payload.type !== "drop") return;
     const paths = ev.payload.paths;
+    if (paths.length) void backend.preopenFiles(paths).catch(() => undefined);
     void restoredReady.then(() => app.openFiles(paths));
   });
 

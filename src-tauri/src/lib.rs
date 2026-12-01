@@ -35,8 +35,56 @@ pub struct AppState {
     /// its own lock, so a long save or search in one file does not block the others.
     paged: Mutex<HashMap<String, Arc<Mutex<PagedDoc>>>>,
     startup_files: Mutex<Vec<String>>,
+    /// Pre-opened file handles captured synchronously on CLI handoff (for example, files opened
+    /// directly from inside a ZIP archive in Windows Explorer, whose temp folder is deleted the
+    /// moment the second instance exits).
+    preopened: Mutex<HashMap<String, (std::fs::File, std::time::Instant)>>,
     /// Files whose interrupted save was dealt with at this start (shown to the user once).
     recovery: Arc<Recovery>,
+}
+
+const PREOPEN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const PREOPEN_LIMIT: usize = 64;
+
+fn preopen_key(path: &str) -> String {
+    path.to_lowercase()
+}
+
+fn prune_preopened(map: &mut HashMap<String, (std::fs::File, std::time::Instant)>) {
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, at)| now.saturating_duration_since(*at) < PREOPEN_TTL);
+}
+
+fn preopen_paths(map: &Mutex<HashMap<String, (std::fs::File, std::time::Instant)>>, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut guard = map.lock();
+    prune_preopened(&mut guard);
+    for path in paths.iter().take(PREOPEN_LIMIT) {
+        if guard.len() >= PREOPEN_LIMIT {
+            break;
+        }
+        if let Ok(f) = std::fs::File::open(path) {
+            if f.metadata().is_ok_and(|m| m.is_file()) {
+                guard.insert(preopen_key(path), (f, std::time::Instant::now()));
+            }
+        }
+    }
+}
+
+fn take_preopened(map: &Mutex<HashMap<String, (std::fs::File, std::time::Instant)>>, path: &str) -> Option<std::fs::File> {
+    let mut guard = map.lock();
+    prune_preopened(&mut guard);
+    guard.remove(&preopen_key(path)).map(|(f, _)| f)
+}
+
+fn release_preopened_paths(map: &Mutex<HashMap<String, (std::fs::File, std::time::Instant)>>, paths: &[String]) {
+    let mut guard = map.lock();
+    prune_preopened(&mut guard);
+    for path in paths {
+        guard.remove(&preopen_key(path));
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -118,17 +166,21 @@ fn open_path_blocking(
     path: String,
     force_paged: bool,
     encoding: Option<String>,
+    preopened: Option<std::fs::File>,
 ) -> Result<(OpenResult, Option<PagedDoc>), String> {
     use std::io::{Read, Seek, SeekFrom};
     let p = PathBuf::from(&path);
-    let mut file = match std::fs::File::open(&p) {
-        Ok(f) => f,
-        Err(e) => {
-            if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
-                return Err(format!("{} is a directory", p.display()));
+    let mut file = match preopened {
+        Some(f) => f,
+        None => match std::fs::File::open(&p) {
+            Ok(f) => f,
+            Err(e) => {
+                if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
+                    return Err(format!("{} is a directory", p.display()));
+                }
+                return Err(format!("Cannot open {}: {e}", p.display()));
             }
-            return Err(format!("Cannot open {}: {e}", p.display()));
-        }
+        },
     };
     let meta = file.metadata().map_err(|e| format!("Cannot open {}: {e}", p.display()))?;
     if meta.is_dir() {
@@ -141,8 +193,8 @@ fn open_path_blocking(
     let (bom, _) = textfmt::detect_bom(&probe[..n]);
     let binary = bom == textfmt::Bom::None && probe[..n].contains(&0);
     if size >= PAGED_THRESHOLD || force_paged {
-        drop(file);
-        let doc = PagedDoc::open_with(&p, encoding.as_deref())?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| format!("Cannot read {}: {e}", p.display()))?;
+        let doc = PagedDoc::open_file(&p, file, encoding.as_deref())?;
         let editable = doc.is_editable();
         let res = OpenResult {
             kind: "paged".into(),
@@ -199,7 +251,8 @@ async fn open_path(
     encoding: Option<String>,
 ) -> Result<OpenResult, String> {
     let force = force_paged.unwrap_or(false);
-    let (res, doc) = run_blocking(move || open_path_blocking(path, force, encoding)).await?;
+    let preopened = take_preopened(&state.preopened, &path);
+    let (res, doc) = run_blocking(move || open_path_blocking(path, force, encoding, preopened)).await?;
     if let Some(doc) = doc {
         state.paged.lock().insert(id, Arc::new(Mutex::new(doc)));
     }
@@ -215,8 +268,7 @@ struct SaveResult {
     path: String,
 }
 
-#[tauri::command]
-async fn save_text(
+async fn save_text_impl(
     path: String,
     text: String,
     encoding: String,
@@ -248,6 +300,21 @@ async fn save_text(
         })
     })
     .await
+}
+
+#[tauri::command]
+async fn save_text(
+    state: State<'_, AppState>,
+    path: String,
+    text: String,
+    encoding: String,
+    eol: Eol,
+    lossy: Option<bool>,
+    expected_mtime: Option<u64>,
+    expected_size: Option<u64>,
+) -> Result<SaveResult, String> {
+    release_preopened_paths(&state.preopened, std::slice::from_ref(&path));
+    save_text_impl(path, text, encoding, eol, lossy, expected_mtime, expected_size).await
 }
 
 #[tauri::command]
@@ -324,7 +391,12 @@ async fn paged_save(
     overwrite_external: Option<bool>,
     expected_mtime: Option<u64>,
 ) -> Result<SaveResult, String> {
+    if let Some(ref p) = path {
+        release_preopened_paths(&state.preopened, std::slice::from_ref(p));
+    }
     let handle = doc_handle(&state, &id)?;
+    let doc_path = handle.lock().path.display().to_string();
+    release_preopened_paths(&state.preopened, std::slice::from_ref(&doc_path));
     run_blocking(move || {
         let mut doc = handle.lock();
         let target = path.map(PathBuf::from).unwrap_or_else(|| doc.path.clone());
@@ -683,7 +755,7 @@ async fn paged_store_edits(state: State<'_, AppState>, id: String) -> Result<(),
 async fn paged_restore(state: State<'_, AppState>, id: String, path: String) -> Result<OpenResult, String> {
     let tab_id = id.clone();
     let (res, doc) = run_blocking(move || {
-        let (mut res, mut doc_opt) = open_path_blocking(path, false, None)?;
+        let (mut res, mut doc_opt) = open_path_blocking(path, false, None, None)?;
         if res.kind != "paged" {
             return Ok((res, doc_opt));
         }
@@ -838,6 +910,16 @@ fn settings_save(value: serde_json::Value) -> Result<(), String> {
 #[tauri::command]
 fn startup_files(state: State<'_, AppState>) -> Vec<String> {
     std::mem::take(&mut *state.startup_files.lock())
+}
+
+#[tauri::command]
+fn preopen_files(state: State<'_, AppState>, paths: Vec<String>) {
+    preopen_paths(&state.preopened, &paths);
+}
+
+#[tauri::command]
+fn release_preopened(state: State<'_, AppState>, paths: Vec<String>) {
+    release_preopened_paths(&state.preopened, &paths);
 }
 
 #[tauri::command]
@@ -1231,7 +1313,7 @@ fn percent_decode(s: &str) -> String {
 /// the raw content; headers carry the URI-encoded path and the modification time the editor
 /// loaded, so a file changed by another program is not overwritten.
 #[tauri::command]
-async fn write_bytes(request: tauri::ipc::Request<'_>) -> Result<SaveResult, String> {
+async fn write_bytes(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> Result<SaveResult, String> {
     let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
         return Err("write_bytes expects raw bytes".into());
     };
@@ -1239,6 +1321,7 @@ async fn write_bytes(request: tauri::ipc::Request<'_>) -> Result<SaveResult, Str
     let path = percent_decode(&header("x-path").ok_or("missing path")?);
     let expected = header("x-mtime").and_then(|s| s.parse::<u64>().ok());
     let expected_len = header("x-size").and_then(|s| s.parse::<u64>().ok());
+    release_preopened_paths(&state.preopened, std::slice::from_ref(&path));
     let bytes = data.to_vec();
     run_blocking(move || {
         let p = PathBuf::from(&path);
@@ -1373,7 +1456,12 @@ async fn find_bytes(path: String, pattern: Vec<u8>, from: u64, backwards: bool, 
 }
 
 #[tauri::command]
-async fn patch_file(path: String, mut patches: Vec<(u64, u8)>, expected_len: u64, expected_mtime: Option<u64>, target: Option<String>) -> Result<SaveResult, String> {
+async fn patch_file(state: State<'_, AppState>, path: String, mut patches: Vec<(u64, u8)>, expected_len: u64, expected_mtime: Option<u64>, target: Option<String>) -> Result<SaveResult, String> {
+    if let Some(ref t) = target {
+        release_preopened_paths(&state.preopened, std::slice::from_ref(t));
+    } else {
+        release_preopened_paths(&state.preopened, std::slice::from_ref(&path));
+    }
     run_blocking(move || {
         let p = PathBuf::from(&path);
         if let Some(target) = target {
@@ -1682,9 +1770,11 @@ pub fn run() {
     let initial = collect_file_args(std::env::args(), &cwd);
     let state = AppState {
         paged: Mutex::new(HashMap::new()),
-        startup_files: Mutex::new(initial),
+        startup_files: Mutex::new(initial.clone()),
+        preopened: Mutex::new(HashMap::new()),
         recovery: Arc::new(Recovery::default()),
     };
+    preopen_paths(&state.preopened, &initial);
     let mut builder = tauri::Builder::default();
     // A portable copy runs on its own: it must not hand its files to an installed copy (both
     // would share one single-instance lock), and it must not write window state to %APPDATA%.
@@ -1696,9 +1786,14 @@ pub fn run() {
                     let _ = w.unminimize();
                     let _ = w.set_focus();
                 }
+                // Pre-open file handles synchronously before returning to the second instance,
+                // because Windows Explorer and archive tools delete temp-extracted files as soon
+                // as the second instance exits.
+                let state = app.state::<AppState>();
+                preopen_paths(&state.preopened, &files);
                 // Queued with the start-up files, so none is lost if the page is not listening
                 // yet; the event only tells the page to take them.
-                app.state::<AppState>().startup_files.lock().extend(files);
+                state.startup_files.lock().extend(files);
                 let _ = app.emit("open-files", ());
             }))
             .plugin(tauri_plugin_window_state::Builder::default().build());
@@ -1781,6 +1876,8 @@ pub fn run() {
             settings_load,
             settings_save,
             startup_files,
+            preopen_files,
+            release_preopened,
             finished_saves,
             find_in_files,
             path_exists,
@@ -2055,7 +2152,7 @@ mod tests {
         let p = dir.path().join("notes.txt");
         std::fs::write(&p, b"from another program").unwrap();
         let known = mtime_of(&p) - 5_000; // the editor loaded an older version
-        let save_sized = |m: Option<u64>, size: Option<u64>| tauri::async_runtime::block_on(save_text(p.display().to_string(), "mine".into(), "UTF-8".into(), Eol::Lf, None, m, size));
+        let save_sized = |m: Option<u64>, size: Option<u64>| tauri::async_runtime::block_on(save_text_impl(p.display().to_string(), "mine".into(), "UTF-8".into(), Eol::Lf, None, m, size));
         let save = |m: Option<u64>| save_sized(m, None);
         let err = save(Some(known)).err().expect("must refuse");
         assert!(err.starts_with(paged::E_EXTERNAL_CHANGE), "{err}");
@@ -2139,11 +2236,44 @@ mod tests {
     #[test]
     fn open_path_reports_directory_error_on_windows() {
         let dir = tempfile::tempdir().unwrap();
-        let err = match open_path_blocking(dir.path().display().to_string(), false, None) {
+        let err = match open_path_blocking(dir.path().display().to_string(), false, None, None) {
             Ok(_) => panic!("opening a directory must fail"),
             Err(e) => e,
         };
         assert!(err.contains("is a directory"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn preopened_temp_archive_file_still_opens_after_path_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_dir = dir.path().join("5ddace5c_sample.zip.964");
+        std::fs::create_dir(&zip_dir).unwrap();
+        let chat = zip_dir.join("chat.txt");
+        let content = "hello from zip\r\nsecond line\r\n";
+        std::fs::write(&chat, content).unwrap();
+        let chat_str = chat.display().to_string();
+
+        // Memory-mode open via pre-opened handle after Explorer removes the extracted file.
+        let preopened: Mutex<HashMap<String, (std::fs::File, std::time::Instant)>> = Mutex::new(HashMap::new());
+        preopen_paths(&preopened, std::slice::from_ref(&chat_str));
+        let handle = take_preopened(&preopened, &chat_str).expect("handle must be pre-opened");
+        std::fs::remove_file(&chat).unwrap();
+        assert!(std::fs::File::open(&chat).is_err(), "fresh open must fail once deleted");
+        let (res, doc) = open_path_blocking(chat_str.clone(), false, None, Some(handle)).unwrap();
+        assert!(doc.is_none());
+        assert_eq!(res.text.as_deref(), Some(content));
+        assert_eq!(res.eol, Eol::CrLf);
+
+        // Paged-mode open via pre-opened handle after deletion also succeeds without re-opening.
+        let big = zip_dir.join("large.txt");
+        std::fs::write(&big, "line one\nline two\n").unwrap();
+        let big_str = big.display().to_string();
+        preopen_paths(&preopened, std::slice::from_ref(&big_str));
+        let handle2 = take_preopened(&preopened, &big_str).expect("paged handle must be pre-opened");
+        std::fs::remove_file(&big).unwrap();
+        let (res2, doc2) = open_path_blocking(big_str, true, None, Some(handle2)).unwrap();
+        assert_eq!(res2.kind, "paged");
+        assert_eq!(doc2.unwrap().read_lines(0, 2).0, "line one\nline two");
     }
 
     #[test]

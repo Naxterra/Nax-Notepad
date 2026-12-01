@@ -676,40 +676,46 @@ export class App {
 
   private async openFilesNow(paths: string[], activate: boolean): Promise<Tab | null> {
     let last: Tab | null = null;
-    for (const p of paths) {
-      const existing = this.findByPath(p);
-      if (existing) {
-        last = existing;
-        continue;
-      }
-      // A file whose unsaved changes are kept from an earlier session opens with those changes,
-      // instead of beside them in a second tab that would later restore the older ones too.
-      const kept = (this.keptMetas ?? []).find((m) => m.path && m.path.toLowerCase() === p.toLowerCase());
-      if (kept) {
-        // The entry stays in the session while it is tried, so a session save in between does
-        // not let the backend delete its recovery data. restoreTab updates or drops it when the
-        // file still cannot be restored.
-        let tab: Tab | null = null;
+    try {
+      for (const p of paths) {
+        const existing = this.findByPath(p);
+        if (existing) {
+          last = existing;
+          continue;
+        }
+        // A file whose unsaved changes are kept from an earlier session opens with those changes,
+        // instead of beside them in a second tab that would later restore the older ones too.
+        const kept = (this.keptMetas ?? []).find((m) => m.path && m.path.toLowerCase() === p.toLowerCase());
+        if (kept) {
+          // The entry stays in the session while it is tried, so a session save in between does
+          // not let the backend delete its recovery data. restoreTab updates or drops it when the
+          // file still cannot be restored.
+          let tab: Tab | null = null;
+          try {
+            tab = await this.restoreTab(kept);
+          } catch (e) {
+            // Opening the disk version beside the kept changes would give two diverging tabs for
+            // one file; the changes stay kept and the user is told why nothing opened.
+            await message(t("{file} has unsaved changes from an earlier session that cannot be restored yet ({error}). They are kept and tried again later.", { file: p, error: errorText(e) }), { title: t("Unsaved changes kept"), kind: "warning" });
+            continue;
+          }
+          // While the session is still being restored, its own report shows everything at the end.
+          if (!this.restoring) this.reportRestoreProblems();
+          if (tab) {
+            this.keptMetas = this.keptMetas.filter((m) => m.id !== kept.id);
+            last = tab;
+            continue;
+          }
+        }
         try {
-          tab = await this.restoreTab(kept);
+          last = await this.openOne(p);
         } catch (e) {
-          // Opening the disk version beside the kept changes would give two diverging tabs for
-          // one file; the changes stay kept and the user is told why nothing opened.
-          await message(t("{file} has unsaved changes from an earlier session that cannot be restored yet ({error}). They are kept and tried again later.", { file: p, error: errorText(e) }), { title: t("Unsaved changes kept"), kind: "warning" });
-          continue;
-        }
-        // While the session is still being restored, its own report shows everything at the end.
-        if (!this.restoring) this.reportRestoreProblems();
-        if (tab) {
-          this.keptMetas = this.keptMetas.filter((m) => m.id !== kept.id);
-          last = tab;
-          continue;
+          await message(String(e), { title: "Nax-Notepad", kind: "error" });
         }
       }
-      try {
-        last = await this.openOne(p);
-      } catch (e) {
-        await message(String(e), { title: "Nax-Notepad", kind: "error" });
+    } finally {
+      if (paths.length && typeof backend.releasePreopened === "function") {
+        void backend.releasePreopened(paths).catch(() => undefined);
       }
     }
     if (last && activate) this.activate(last);

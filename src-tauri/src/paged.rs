@@ -283,7 +283,13 @@ impl PagedDoc {
     /// Open `path`; `forced` is an encoding label chosen by the user ("Reopen with encoding")
     /// instead of detection.
     pub fn open_with(path: &Path, forced: Option<&str>) -> Result<PagedDoc, String> {
-        let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        Self::open_file(path, file, forced)
+    }
+
+    /// Open `path` using an already-open `file` handle so short-lived archive-extracted temp
+    /// files remain readable even if the caller removes the directory entry immediately.
+    pub fn open_file(path: &Path, mut file: File, forced: Option<&str>) -> Result<PagedDoc, String> {
         let disk = DiskState::read_file(&mut file, hash_bytes).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         // SAFETY: the mapping is read-only. Changes made by other programs while the file is
         // open are detected through `disk` before saving (see `disk_changed`).

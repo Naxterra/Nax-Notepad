@@ -2495,6 +2495,23 @@ test("toggling Markdown Live Preview on a plain-text tab switches it to Markdown
   assert.deepEqual(dispatched[2].effects, { livePreview: ["live-preview-ext"] });
 });
 
+test("openFiles releases pre-opened file handles even when the file is already open", async () => {
+  const released = [];
+  const oldRelease = backend.releasePreopened;
+  backend.releasePreopened = async (paths) => {
+    released.push(paths);
+  };
+  try {
+    const tab = memoryTab({ path: "C:/notes/already.txt", name: "already.txt" });
+    const app = fakeApp(tab, { state: EditorState.create({ doc: "hi" }) });
+    app.activate = () => {};
+    await app.openFiles(["C:/notes/already.txt"]);
+    assert.deepEqual(released, [["C:/notes/already.txt"]]);
+  } finally {
+    backend.releasePreopened = oldRelease;
+  }
+});
+
 (async () => {
   let failures = 0;
   for (const [name, fn] of tests) {

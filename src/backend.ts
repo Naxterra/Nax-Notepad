@@ -212,6 +212,8 @@ export const backend = {
   settingsLoad: () => invoke<Record<string, unknown>>("settings_load"),
   settingsSave: (value: Record<string, unknown>) => invoke<void>("settings_save", { value }),
   startupFiles: () => invoke<string[]>("startup_files"),
+  preopenFiles: (paths: string[]) => invoke<void>("preopen_files", { paths }),
+  releasePreopened: (paths: string[]) => invoke<void>("release_preopened", { paths }),
   /**
    * Interrupted saves of hard-linked files that were dealt with when the app started. Waits
    * until that is done, so ask before restoring tabs.
