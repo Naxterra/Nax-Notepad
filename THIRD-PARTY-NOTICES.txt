@@ -1,6 +1,6 @@
 Nax-Notepad: third-party notices
 
-Nax-Notepad itself is licensed under the Nax Source-Available License 1.0 (see the file LICENSE). Section 8 of that license says that the texts and notices of bundled third-party components are included with the software. This file contains them. The components below are separate works under their own licenses, and nothing in the Nax Source-Available License 1.0 changes those licenses.
+Nax-Notepad itself is licensed under the Nax Source-Available License 1.1 (see the file LICENSE). Section 8 of that license says that the texts and notices of bundled third-party components are included with the software. This file contains them. The components below are separate works under their own licenses, and nothing in the Nax Source-Available License 1.1 changes those licenses.
 
 What is listed. Only components whose code is part of the shipped program are listed. Build tools, compilers, test frameworks, the Inno Setup installer compiler and Windows itself are not. The Microsoft Edge WebView2 runtime that Nax-Notepad uses to show its window is part of Windows, is not bundled and is not listed.
 
